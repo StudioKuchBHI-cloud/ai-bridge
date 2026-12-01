@@ -49,6 +49,15 @@ label.sw{display:flex;align-items:center;gap:8px;padding:4px 0}
   <div class="note">Power in watts cannot be measured per program on Windows, so it is not shown.</div>
 </div>
 <div class="card">
+  <h2>AI traffic since <span id="uSince">start</span></h2>
+  <div class="gl"><span>Calls</span><b id="uCalls">0</b></div>
+  <div class="gl"><span>Sent to FigJam (about, in tokens)</span><b id="uIn">0</b></div>
+  <div class="gl"><span>Read back (about, in tokens)</span><b id="uOut">0</b></div>
+  <table><thead><tr><th>Operation</th><th class="n">Calls</th><th class="n">Tokens back</th></tr></thead><tbody id="uRows"></tbody></table>
+  <div class="row" style="margin-top:6px"><button id="bUsage">Reset counter</button></div>
+  <div class="note">An estimate (4 characters = 1 token) of what passes through AI Bridge. It does not include the AI tool's own instructions or thinking. Kept in memory only.</div>
+</div>
+<div class="card">
   <label class="sw"><input type="checkbox" id="swBridge"> Start AI Bridge when I sign in</label>
   <label class="sw"><input type="checkbox" id="swMon"> Show this status icon when I sign in</label>
   <div class="row" style="margin-top:6px"><button id="bDesk">Put an icon on my desktop</button></div>
@@ -77,12 +86,16 @@ function render(s){last=s;var L=$("light");L.className="light "+(s.state==="runn
  $("cpuN").textContent=s.totals.cpu+"%";$("ramN").textContent=s.totals.mb+" MB";
  var tb=$("rows");tb.innerHTML="";(s.procs||[]).forEach(function(p){var tr=document.createElement("tr");[ROLE[p.role]||p.role,p.pid,p.cpu+"%",p.mb].forEach(function(v,i){var td=document.createElement("td");if(i)td.className="n";td.textContent=v;tr.appendChild(td);});tb.appendChild(tr);});
  if(!(s.procs||[]).length){var tr=document.createElement("tr");var td=document.createElement("td");td.colSpan=4;td.textContent="No AI Bridge programs are running.";tr.appendChild(td);tb.appendChild(tr);}
+ var u=s.usage;$("uCalls").textContent=u?u.calls:0;$("uIn").textContent=u?u.tokensIn:0;$("uOut").textContent=u?u.tokensOut:0;$("uSince").textContent=u?new Date(u.since).toLocaleTimeString():"start";
+ var ur=$("uRows");ur.innerHTML="";((u&&u.top)||[]).slice(0,6).forEach(function(r){var tr=document.createElement("tr");[r.op,r.calls,r.outTokens].forEach(function(v,i){var td=document.createElement("td");if(i)td.className="n";td.textContent=v;tr.appendChild(td);});ur.appendChild(tr);});
+ if(!u||!u.top||!u.top.length){var tr=document.createElement("tr");var td=document.createElement("td");td.colSpan=3;td.textContent="No calls yet.";tr.appendChild(td);ur.appendChild(tr);}
  if(document.activeElement!==$("swBridge"))$("swBridge").checked=!!s.autostart;if(document.activeElement!==$("swMon"))$("swMon").checked=!!s.monitorAutostart;}
 function poll(){fetch("/api/status",{cache:"no-store"}).then(function(r){return r.json();}).then(render).catch(function(){$("title").textContent="Monitor stopped";$("sub").textContent="Reopen it from the Start menu or the tray icon.";$("light").className="light";});}
 $("bRestart").onclick=function(){var b=this;b.disabled=true;setMsg("Restarting...");post("restart").then(function(r){setMsg(r.message);b.disabled=false;poll();}).catch(function(){b.disabled=false;setMsg("The monitor did not answer.");});};
 $("bStop").onclick=function(){var b=this;if(Date.now()-stopArm>4000){stopArm=Date.now();b.textContent="Press again to confirm";setTimeout(function(){b.textContent="Stop everything";},4000);return;}stopArm=0;b.textContent="Stop everything";b.disabled=true;setMsg("Stopping...");post("stop-all").then(function(r){setMsg(r.message);b.disabled=false;poll();});};
 $("swBridge").onchange=function(){var on=this.checked;post("autostart",{on:on}).then(function(r){if(!r.ok){setMsg(r.message);}poll();});};
 $("swMon").onchange=function(){var on=this.checked;post("monitor-autostart",{on:on}).then(function(r){if(!r.ok){setMsg(r.message);}poll();});};
+$("bUsage").onclick=function(){post("usage-reset").then(function(r){setMsg(r.message);poll();});};
 $("bDesk").onclick=function(){post("desktop-icon").then(function(r){setMsg(r.message);});};
 poll();setInterval(poll,3000);window.addEventListener("resize",function(){if(last)render(last);});
 </script></body></html>`;

@@ -175,13 +175,15 @@ async function runMonitor(ctx, argv) {
       const run = await ctx.findRunning();
       let boards = [];
       if (run) { try { const b = await ctx.request(run.port, 'GET', '/boards', undefined, (run.reg || ctx.readReg() || {}).token, 3000); boards = (b.json && b.json.boards) || []; } catch (e) {} }
+      let usage = null;
+      if (run) { try { const u = await ctx.request(run.port, 'GET', '/usage', undefined, (run.reg || ctx.readReg() || {}).token, 3000); usage = u.json || null; } catch (e) {} }
       const ports = await portReport(ctx, procs);
       const blocked = !run && ports.every(p => p.state !== 'free');
       history.push({ t: now, cpu: Math.round(total * 10) / 10, mb }); while (history.length > HISTORY_MAX) history.shift();
       snap = { state: run ? 'running' : blocked ? 'blocked' : 'stopped', time: now, version: ctx.VERSION,
         bridge: run ? { port: run.port, version: run.health && run.health.version, boards: boards.map(b => ({ name: b.name, code: b.code, page: b.page, workspace: b.workspace })) } : null,
         agents: rows.filter(r => r.role === 'agent').length, procs: rows, ports, totals: { cpu: Math.round(total * 10) / 10, mb, cores },
-        autostart: ctx.autostartGet(), monitorAutostart: monitorAutostartGet(ctx), history };
+        autostart: ctx.autostartGet(), monitorAutostart: monitorAutostartGet(ctx), history, usage };
     } catch (e) { snap = snap || { state: 'stopped', error: String(e.message || e), history }; }
   }
 
@@ -192,6 +194,7 @@ async function runMonitor(ctx, argv) {
     async start() { if (busy) return { ok: false, message: 'Already working on it.' }; busy = true; try { let run = await ctx.findRunning(); if (!run) { try { cp.spawn(fs.existsSync(ctx.INSTALLED_EXE) ? ctx.INSTALLED_EXE : process.execPath, ['serve'], { detached: true, stdio: 'ignore', windowsHide: true, env: process.env }).unref(); } catch (e) {} for (let i = 0; i < 30 && !run; i++) { await ctx.sleep(300); run = await ctx.findRunning(); } } await sample(); return { ok: !!run, port: run ? run.port : null, message: run ? 'AI Bridge is running on port ' + run.port + '.' : 'AI Bridge did not start.' }; } finally { busy = false; } },
     async autostart(b) { try { const on = ctx.autostartSet(!!b.on); await sample(); return { ok: true, on }; } catch (e) { return { ok: false, message: String(e.message || e) }; } },
     async 'monitor-autostart'(b) { try { const on = monitorAutostartSet(ctx, !!b.on); await sample(); return { ok: true, on }; } catch (e) { return { ok: false, message: String(e.message || e) }; } },
+    async 'usage-reset'() { const run = await ctx.findRunning(); if (!run) return { ok: false, message: 'AI Bridge is not running.' }; try { await ctx.request(run.port, 'POST', '/usage-reset', {}, (run.reg || ctx.readReg() || {}).token, 3000); await sample(); return { ok: true, message: 'Traffic counter reset.' }; } catch (e) { return { ok: false, message: String(e.message || e) }; } },
     async 'desktop-icon'() { try { return desktopIcon(ctx); } catch (e) { return { ok: false, message: String(e.message || e) }; } },
     async quit() { setTimeout(() => process.exit(0), 200); return { ok: true }; }
   };

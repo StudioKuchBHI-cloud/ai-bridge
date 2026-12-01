@@ -11,7 +11,7 @@ const http = require('http');
 const cp = require('child_process');
 const crypto = require('crypto');
 
-const VERSION = '1.5.0';
+const VERSION = '1.9.0';
 const PROTOCOL = 2;
 const PORTS = process.env.AIBRIDGE_PORTS ? process.env.AIBRIDGE_PORTS.split(',').map(Number).filter(Boolean) : [3055, 3056, 3057, 3058];
 const WIN = process.platform === 'win32';
@@ -70,6 +70,7 @@ async function findRunning() {
 
 // ---------- monitor (status widget, tray icon, restart) ----------
 const monitor = require('./monitor');
+const library = require('./library');
 const monCtx = () => ({ HOME, PORTS, VERSION, INSTALLED_EXE, NO_SYSTEM, readReg, findRunning, health, request, sleep, out, autostartGet, autostartSet });
 
 // ---------- autostart ----------
@@ -88,6 +89,69 @@ function autostartSet(on) {
   return autostartGet();
 }
 
+// The full text stays in instructions.md. The MCP tool bridge_instructions gives a short core first and the parts below on request (topic).
+const TOPIC_OF = (heading) => /^Tables/i.test(heading) ? 'tables' : /^Vector drawing/i.test(heading) ? 'vector' : /^Library/i.test(heading) ? 'advanced' : null;
+function splitTopics(text) {
+  const core = [], topics = {}; let cur = null;
+  for (const ln of text.split('\n')) {
+    const m = /^### (.+)$/.exec(ln);
+    if (m) { cur = TOPIC_OF(m[1]); if (cur && !topics[cur]) topics[cur] = []; } else if (/^## /.test(ln)) cur = null;
+    (cur ? topics[cur] : core).push(ln);
+  }
+  return { core: core.join('\n'), topics: Object.fromEntries(Object.keys(topics).map(k => [k, topics[k].join('\n')])) };
+}
+// The short text an AI reads first (about 800 tokens): rules, an index of the operations as short signatures, and how to ask for more.
+function coreText() {
+  return [
+    '# AI Bridge (short). Draws on the FigJam board the user has open.',
+    'Start: bridge_verify, tell the user the board name and code, wait for their yes before editing.',
+    '## Rules',
+    '- Work only in sections the user shared. READ = look only. EDIT = you may change. Everything else is out of reach. If a change is refused as read only, ask the user to switch it to EDIT. Never work around it.',
+    '- parent defaults to the default (star) section. x and y are relative to it. Colours are hex.',
+    '- Batches of about 50 ops. Check the results before sending more. Replies are short (ids and position); add verbose: true for detail.',
+    '- Keep calls cheap: start with context summary:true; place with below / rightOf ("prev", or "$N" = the item op N of this batch made) instead of coordinates; review with check, not pictures; run library list before drawing and use a stamp or recipe if one fits; save shapes worth reusing (never replace; tell the user).',
+    '- Big batch: put {"op":"dryrun"} first to check it, or {"op":"atomic"} first for all or nothing.',
+    '## Operations (fields in brackets; details: bridge_instructions topic: "<op>")',
+    'Look: context(id, summary, fields, offset, selection, since, maxText) feedback find(query, type, parent, limit) read(parent) selection export(id, maxSize, scale) freespace(w, h, where) check(parent, vectors) watch(seconds)',
+    'Make: section(name, w, h) sticky(text, color) stickies(texts, cols) text(text, size, style) shape(shapeType, text, w, h, fill) connector(from, to, label) flow(items) kanban(columns) timeline(items) code(code) image(base64) linkcard(url) table (topic "tables")',
+    'Change: update(id, text, x, y, fill, w, h) move(ids, dx, dy) duplicate(ids, count, direction, gap, with) layout(ids, mode, cols, gap) arrange(ids, action) fit remove(ids) clear zoom',
+    'Batch and reuse: dryrun atomic group(ops) styles(set) library(action) stamp(name, w, colors) recipe(name, params)',
+    'Common fields on making ops: parent, x, y, as (named style), key (edit instead of duplicating), below, rightOf.',
+    'Topics: "<op name>" (for example "sticky"), "tables", "vector" (AI Canvas drawing and looks), "advanced" (library, styles, keys, groups), "all" (everything).'
+  ].join('\n');
+}
+// Pieces of the full text, found by name: one operation (its table row), or a whole area.
+function opRows(full, name) {
+  const want = String(name).toLowerCase(), rows = [];
+  for (const ln of full.split('\n')) {
+    if (!ln.startsWith('| `')) continue;
+    const cell = ln.split('|')[1] || '', toks = (cell.match(/`([^`]+)`/g) || []).map(t => t.slice(1, -1).toLowerCase());
+    if (toks.includes(want)) rows.push(ln);
+  }
+  return rows;
+}
+function instructionsFor(topic) {
+  const full = instructionsText(), t = String(topic || '').toLowerCase().trim();
+  if (!t) return coreText();
+  if (t === 'all' || t === 'full') return full;
+  const sp = splitTopics(full), names = Object.keys(sp.topics);
+  if (sp.topics[t]) return '# AI Bridge: ' + t + '\n\n' + sp.topics[t];
+  const rows = opRows(full, t);
+  if (rows.length) return '# AI Bridge: ' + t + '\n| op | fields | notes |\n|---|---|---|\n' + rows.join('\n');
+  return 'No topic "' + t + '". Use an operation name (for example "sticky"), or one of: ' + names.join(', ') + ', all.';
+}
+// What instructions.md holds on disk: a few lines for command-line AIs, then the same short core.
+function cliText() {
+  return [
+    '# AI Bridge for command-line AIs',
+    'Client: ' + INSTALLED_EXE + ' (set AI_CLIENT=<your name> so the user sees which tool connected).',
+    'Commands: status | boards | verify [--board CODE] | send ops.json [--board CODE] (use - for stdin) | help [topic] | restart.',
+    'If AI Bridge shows up to you as tools (bridge_status, bridge_verify, bridge_send, bridge_instructions), use them instead of the client.',
+    'Details of any operation: run help <op> (for example help sticky), or help all.',
+    '',
+    coreText()
+  ].join('\n') + '\n';
+}
 // ---------- instructions file for AI tools ----------
 function instructionsText() {
   const exe = INSTALLED_EXE;
@@ -125,14 +189,22 @@ If AI Bridge appears to you as tools (\`bridge_instructions\`, \`bridge_status\`
 ## 4. Operations (\`ops.json\` holds an array of \`{"op": "...", ...}\`)
 The user lists sections for you. A section marked READ you may look at and review (\`context\`, \`read\`, \`find\`, \`tableread\`, \`export\`) but never change. A section marked EDIT, the workspace and sections you create yourself (when the user has switched on "Let the AI create sections") you may also change. Anything else on the board is out of reach. If a change is refused as read only, tell the user which section and ask them to switch it to EDIT in the plugin window; do not try to work around it. \`parent\` is optional and defaults to the workspace. Coordinates are relative to the workspace. Colours are hex strings. Keep batches to about 50 ops and check the results before sending more.
 
+## Keeping calls cheap
+- Replies to changes are short: ids and position only. Add \`verbose: true\` to an op if you need the full description.
+- Do not work out coordinates. In a batch, \`below\` and \`rightOf\` place an item next to another: \`"below": "prev"\` (the item made just before), \`"below": "$2"\` (the item the 2nd op of this batch made), or \`"below": {"id": "2:15", "gap": 24}\`. \`$N\` also works in any id field (\`ids\`, \`from\`, \`to\`, \`parent\`), so one batch can make something and then use it. For existing items use \`layout\`.
+- Make repeated cards with one \`duplicate\` and \`with\`, not one call per card.
+- Use the library. Before you draw something that may already exist (an arrow, an icon, a repeated card), run \`library\` \`list\` with a \`query\` and place a matching \`stamp\` or \`recipe\` instead of drawing it again. When you draw a shape that is likely to be reused, save it with \`library\` \`save\` (plain name, a folder, tags, a short description), never with \`replace\` over something that exists, and tell the user what you saved. The user can see, rename, move and delete everything in the Library tab of the plugin.
+- Review with \`context\` \`summary: true\` and \`check\` before you ask for a picture.
+- Pictures are small unless you ask: \`export\` keeps the longest side to 1200 px (\`maxSize\` or \`scale\` change that). Send a big batch first with \`{"op":"dryrun"}\` as its first op, or with \`{"op":"atomic"}\` to keep it all or nothing. Reuse saved looks with \`styles\` and \`"as"\`, saved drawings with \`stamp\`, and \`key\` to edit instead of duplicating. Details: \`library\`, \`styles\`, \`watch\` in the topic "advanced".
+
 ### Read and find
 | op | Fields | Notes |
 |---|---|---|
-| \`context\` | \`id\` (optional), \`limit\`, \`maxText\` | start here. Every section the user listed, each with the user's description, its mode (read or edit) and an outline of what is inside. Use the descriptions to know what each section is for and what the user wants done with it. Item text is shortened to 160 characters; an item with \`cut: true\` was shortened (\`fullLength\` says how long it is). To read it whole, call again with \`maxText\` up to 5000 (and \`id\` to keep the answer small) |
+| \`context\` | \`id\` (optional), \`limit\`, \`maxText\`, \`fields\`, \`offset\`, \`summary\`, \`selection\`, \`since\` | start here. Every section the user listed, each with the user's description, its mode (read or edit) and an outline of what is inside. Use the descriptions to know what each section is for and what the user wants done with it. Item text is shortened to 160 characters; an item with \`cut: true\` was shortened (\`fullLength\` says how long it is). To read it whole, call again with \`maxText\` up to 5000 (and \`id\` to keep the answer small). Cheaper reads: \`summary: true\` gives one line per section (counts, overlaps, free space) and no item list, so use it first; \`fields\` (for example \`"id,text"\`; allowed: id, type, name, x, y, w, h, text, fill) keeps only those columns; \`offset\` continues a long list (the reply gives \`nextOffset\`); \`selection: true\` reads only what the user has selected; each full read returns a \`token\`, and \`since: token\` later returns only what was added, changed or removed |
 | \`feedback\` | \`id\` (optional), \`maxText\`, \`reach\` | the notes the user left as stickies, each with the item it belongs to. Read only, works in READ and EDIT sections. \`kind\`: problem (red or orange), approved (green), note (other colours). \`how\`: connector (joined by a line), on top (sits on the item), beside (a coloured note near the item, within \`reach\`, default 250). Plain stickies that point at nothing are only counted in \`content\`. Use it when the user says they left feedback or asks you to check their notes: compare what you made with each note and with the section description (what it is used for), say what you would change, and change only EDIT sections after a yes. Notes are cut at 400 characters (\`cut: true\`); raise \`maxText\` for more |
 | \`identity\` | none | board name, page, workspace, \`listed\` (the sections above with descriptions and modes), whether you may create sections, sections you made, top-level section names |
 | \`read\` | \`parent\` | children of the workspace or of a node inside it |
-| \`find\` | \`query\`, \`type\`, \`parent\`, \`limit\`, \`maxText\` | case-insensitive search of names and text (stickies, shapes, text, code, table cells). \`type\` is for example STICKY, SHAPE_WITH_TEXT, TEXT, TABLE, CODE_BLOCK. Use this instead of reading everything. Text is shortened to 120 characters (\`cut: true\`); pass \`maxText\` up to 5000 for the whole text |
+| \`find\` | \`query\`, \`type\`, \`parent\`, \`limit\`, \`maxText\`, \`fields\`, \`offset\` | case-insensitive search of names and text (stickies, shapes, text, code, table cells). \`type\` is for example STICKY, SHAPE_WITH_TEXT, TEXT, TABLE, CODE_BLOCK. Use this instead of reading everything. Text is shortened to 120 characters (\`cut: true\`); pass \`maxText\` up to 5000 for the whole text |
 | \`selection\` | none | what the user has selected |
 | \`export\` | \`id\` (default workspace), \`scale\` (0.1 to 4), \`format\` PNG, JPG or SVG | a picture of the node. The client saves it under the AIBridge folder in \`exports\` and returns the file path in \`file\`. Look at that file to see the board |
 | \`freespace\` | \`w\`, \`h\`, \`gap\`, \`where\` (below or right) | an empty spot inside the workspace; says if it fits and what size the workspace needs |
@@ -185,12 +257,27 @@ Rich look (every \`pp.shape\`, \`pp.path\` and \`pp.restyle\` also takes \`rich\
 | \`effects\` | \`{noise: {size, density, opacity}, texture: {size, radius}, progressiveBlur: {radius, start}, blur, shadow: {x, y, blur, color, opacity}}\` | grain, a rough texture, a blur that grows from top to bottom (replaces plain \`blur\`), a drop shadow |
 \`pp.read\` returns the saved look as \`rich\`. Example: \`{"op":"pp.path","points":[...],"width":18,"stroke":"#222222","rich":{"profile":"TAPER","stroke":{"type":"linear","colors":["#ff5a36","#3b6fd4"],"angle":0}}}\`.
 
+### Library, styles, keys and safe batches
+| op | fields | notes |
+|---|---|---|
+| \`library\` | \`action\`: \`list\` (\`query\`, \`kind\`, \`tag\`, \`folder\`), \`folders\`, \`get\` (\`name\`, \`full\`), \`save\`, \`move\` (\`name\`, \`folder\`), \`rename\` (\`name\`, \`to\`), \`delete\` (\`name\`) | the owner's saved stamps and recipes, kept on this computer. Names are \`name\` or \`folder/name\` (one folder level, for example \`arrows/curved\`). A library op must be the only op in its call. \`list\` gives names, descriptions and sizes only (cheap). \`save\` with \`ids\` of drawings (vectors) makes a stamp: \`name\`, \`description\`, \`tags\`, \`replace\`. \`save\` with \`kind: "recipe"\`, \`ops\` and \`params\` makes a recipe |
+| \`stamp\` | \`name\`, \`x\`, \`y\`, \`w\` or \`scale\`, \`rotate\` (degrees), \`colors\` (list in the order of the stamp's \`colors\`, or \`{"c1": "#hex"}\`), \`parent\`, \`below\`, \`rightOf\` | places a saved drawing. Needs AI Canvas. One short call; you never read the shape data. All or nothing |
+| \`recipe\` | \`name\`, \`params\` (object), \`x\`, \`y\`, \`parent\`, \`below\`, \`rightOf\` | runs a saved list of operations with your parameters. Positions inside a recipe are relative to its \`x\`, \`y\`. All or nothing |
+| \`styles\` | \`set\` (\`{"card": {"color": "#ffcc00", "w": 300}}\`), \`remove\` (names), \`clear\` | named looks saved in the file. Then any sticky, text, shape or pp op takes \`"as": "card"\`; fields you send yourself win. With no arguments it lists them |
+| \`key\` (a field) | on \`sticky\`, \`text\`, \`shape\`, \`pp.path\`, \`pp.shape\` | the first send makes the item and tags it; sending the same \`key\` again edits that item instead of making a copy |
+| \`dryrun\` | first op of a batch | checks every op after it (known op, needed fields, styles, references, and the same permission rules) and changes nothing. Send it first for a big batch |
+| \`atomic\` | first op of a batch | all or nothing: if an op fails, what the batch created is removed and moved items go back; the rest is reported as not run. Edits to the text or colour of existing items are not undone |
+| \`group\` | \`ops\` (up to 200), \`x\`, \`y\`, \`parent\` | runs the steps as one all-or-nothing step. \`$N\` inside counts the group's own steps |
+| \`watch\` | \`seconds\` (1 to 60, default 20) | waits until the user selects something or the board changes, then answers in a few words (\`reason\`, \`selection\`). Use it instead of reading again and again |
+
 ### Change and arrange
 | op | Fields | Notes |
 |---|---|---|
 | \`update\` | \`id\`, plus \`text\`, \`x\`, \`y\`, \`name\`, \`fill\`, \`w\`+\`h\` | |
 | \`move\` | \`ids\`, \`dx\`, \`dy\` (or \`x\`, \`y\` for a single node) | |
-| \`duplicate\` | \`ids\`, \`dx\`, \`dy\`, \`count\` | copies of nodes |
+| \`duplicate\` | \`ids\`, \`dx\`, \`dy\`, \`count\`, \`direction\` (down or right), \`gap\`, \`with\` | copies of nodes. \`direction\` + \`gap\` line the copies up under or beside the original with no arithmetic. \`with\` makes one copy per entry (up to 50) and changes the text inside it: each entry is a list of new texts in reading order (top to bottom, left to right), or an object {old text: new text}. One call makes five cards from one template |
+| \`layout\` | \`ids\` (2 or more), \`mode\` (grid, row or column), \`cols\`, \`gap\`, \`x\`, \`y\` | places existing items in a grid, row or column from where the first one is. Replies with where the next row would start (\`next\`) |
+| \`check\` | \`parent\`, \`limit\`, \`vectors\` | read only. One short text report of problems in a section: items that overlap, items past the section edge, and text that probably does not fit (an estimate). Vector drawings are left out unless \`vectors: true\`, because drawings overlap on purpose. Use it instead of an \`export\` picture to review your own work |
 | \`arrange\` | \`ids\`, \`action\` (\`align\` or \`distribute\`), \`align\` (LEFT, CENTER, RIGHT, TOP, MIDDLE, BOTTOM; aligns to the first id), \`axis\` (H or V), \`gap\` | |
 | \`fit\` | \`padding\` | resizes the workspace to fit what is inside it |
 | \`remove\` | \`ids\` | only nodes inside the workspace |
@@ -248,12 +335,56 @@ async function serve(argv) {
     return { err: { code: 409, error: 'several boards are connected. Ask the user which one, then pass --board CODE.', boards: list.map(publicBoard) } };
   }
 
+  // Traffic counter: how much text goes in and out per call and per operation (about 4 characters = 1 token). Kept in memory only, never written to disk, no content stored.
+  const usage = { since: Date.now(), calls: 0, bytesIn: 0, bytesOut: 0, byOp: {}, recent: [] };
+  const noteUsage = (ops, inBytes, result, client) => {
+    let outBytes = 0;
+    (result || []).forEach((r, i) => { const op = (ops[i] && typeof ops[i].op === 'string' ? ops[i].op : '?').slice(0, 40); const b = Buffer.byteLength(JSON.stringify(r)); outBytes += b; const e = usage.byOp[op] || (usage.byOp[op] = { n: 0, out: 0, big: 0 }); e.n++; e.out += b; if (b > e.big) e.big = b; });
+    usage.calls++; usage.bytesIn += inBytes; usage.bytesOut += outBytes;
+    usage.recent.push({ t: Date.now(), client, ops: ops.length, inBytes, outBytes }); while (usage.recent.length > 20) usage.recent.shift();
+  };
+  const usageView = () => {
+    const tok = (b) => Math.round(b / 4);
+    const top = Object.keys(usage.byOp).map(k => ({ op: k, calls: usage.byOp[k].n, outTokens: tok(usage.byOp[k].out), biggestTokens: tok(usage.byOp[k].big) })).sort((x, y) => y.outTokens - x.outTokens).slice(0, 12);
+    return { since: usage.since, calls: usage.calls, tokensIn: tok(usage.bytesIn), tokensOut: tok(usage.bytesOut), top, recent: usage.recent.map(r => ({ t: r.t, client: r.client, ops: r.ops, tokensIn: tok(r.inBytes), tokensOut: tok(r.outBytes) })), note: 'Estimate: 4 characters = 1 token. Counts what passes through AI Bridge (what the AI sends and gets back), not the AI tool\'s own thinking or instructions. In memory only; nothing is stored.' };
+  };
+
+  // Ask the plugin for something ourselves (used to read drawings when saving a stamp). Resolves with the result list, or rejects on timeout.
+  const askBoard = (b, ops, ms) => new Promise((resolve, reject) => {
+    const id = ++seq; const t = setTimeout(() => { pending.delete(id); reject(new Error('timeout waiting for FigJam')); }, ms || 30000);
+    pending.set(id, (result) => { clearTimeout(t); resolve(result); });
+    try { b.ws.send(JSON.stringify({ type: 'cmd', id, ops, client: 'ai-bridge' })); } catch (e) { clearTimeout(t); pending.delete(id); reject(e); }
+  });
+  const partsFromReads = (reads) => reads.map(r => (r && r.ok && r.data && r.data.drawing) ? { x: r.data.x, y: r.data.y, w: r.data.w, h: r.data.h, drawing: r.data.drawing, rich: r.data.rich } : null).filter(Boolean);
+  // library ops run here, in the companion. They must be alone in the call.
+  const libraryOp = async (o, b) => {
+    const act = String(o.action || 'list');
+    if (act === 'list') { const items = library.list(HOME, o); return { count: items.length, entries: items, folder: library.dirOf(HOME), note: 'Names look like "name" or "folder/name". Use {"op":"stamp","name":...,"x":..,"y":..,"w":..,"colors":[..]} or {"op":"recipe","name":...,"params":{..}}. Ask {"op":"library","action":"get","name":...} for the details of one. Narrow a long list with folder, kind, tag or query.' }; }
+    if (act === 'folders') return { folders: library.folders(HOME) };
+    if (act === 'move') return library.moveTo(HOME, o.name, o.folder);
+    if (act === 'rename') return library.renameTo(HOME, o.name, o.to);
+    if (act === 'get') { const e = library.readEntry(HOME, library.checkName(o.name)); if (!e) throw new Error('no library entry named "' + o.name + '" (have: ' + (library.names(HOME).join(', ') || 'none') + ')'); return o.full ? e : library.summary(e); }
+    if (act === 'delete') return library.remove(HOME, o.name);
+    if (act === 'save') {
+      const name = library.checkName(o.name), kind = o.kind === 'recipe' ? 'recipe' : 'stamp';
+      if (kind === 'recipe') return library.save(HOME, library.buildRecipe(name, o), { replace: !!o.replace });
+      const ids = o.ids || (o.id ? [o.id] : []); if (!ids.length) throw new Error('save needs ids: the drawings (vectors made with AI Canvas) to keep as a stamp');
+      if (!b) throw new Error('no board connected: a stamp is read from the board');
+      const reads = await askBoard(b, ids.map(id => ({ op: 'pp.read', id })));
+      const bad = reads.find(r => !r.ok); if (bad) throw new Error(bad.error);
+      return library.save(HOME, library.buildStamp(name, partsFromReads(reads), o), { replace: !!o.replace });
+    }
+    throw new Error('library action must be list, folders, get, save, move, rename or delete');
+  };
+
   const server = http.createServer((req, res) => {
     const send = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
     if (req.headers.origin) return send(403, { error: 'browser requests are not allowed' });
     if (req.method === 'GET' && req.url === '/health') return send(200, { app: 'ai-bridge', version: VERSION, protocol: PROTOCOL, boards: boards.size, iid: iidOf(TOKEN) });
     if (!authOk(req)) return send(401, { error: 'missing or wrong token. The client reads it from ' + REG });
     if (req.method === 'GET' && req.url === '/boards') return send(200, { boards: [...boards.values()].map(publicBoard) });
+    if (req.method === 'GET' && req.url === '/usage') return send(200, usageView());
+    if (req.method === 'POST' && req.url === '/usage-reset') { usage.since = Date.now(); usage.calls = 0; usage.bytesIn = 0; usage.bytesOut = 0; usage.byOp = {}; usage.recent = []; return send(200, { ok: true }); }
     if (req.method === 'POST' && req.url === '/shutdown') { send(200, { ok: true }); setTimeout(() => process.exit(0), 100); return; }
     if (req.method === 'POST' && req.url === '/cmd') {
       if (!String(req.headers['content-type'] || '').startsWith('application/json')) return send(415, { error: 'content-type must be application/json' });
@@ -261,10 +392,21 @@ async function serve(argv) {
       req.on('data', c => { size += c.length; if (size > 64 * 1024 * 1024) { req.destroy(); } else chunks.push(c); });
       req.on('end', () => {
         let parsed; try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (e) { return send(400, { error: 'bad json' }); }
+        const opsIn = Array.isArray(parsed.ops) ? parsed.ops : [];
+        if (opsIn.some(o => o && o.op === 'library')) {
+          if (opsIn.length !== 1) return send(400, { error: 'a library op must be the only op in its call (it runs on this computer, not on the board). Send it on its own.' });
+          const lo = opsIn[0]; const needsBoard = String(lo.action) === 'save' && lo.kind !== 'recipe';
+          const pl = needsBoard ? pick(parsed.board) : { board: null };
+          if (pl.err) return send(pl.err.code, { error: pl.err.error, boards: pl.err.boards });
+          return libraryOp(lo, pl.board).then(data => send(200, { result: [{ ok: true, op: 'library', data }] }), e => send(200, { result: [{ ok: false, op: 'library', error: String((e && e.message) || e) }] }));
+        }
+        // stamp and recipe ops are turned into one group op in the same place, so $N numbering and results stay lined up
+        try { parsed.ops = opsIn.map((o, i) => { if (o && (o.op === 'stamp' || o.op === 'recipe')) { try { return library.expand(HOME, o); } catch (e) { throw new Error('op ' + (i + 1) + ' (' + o.op + '): ' + String((e && e.message) || e)); } } return o; }); } catch (e) { return send(400, { error: String((e && e.message) || e) }); }
         const p = pick(parsed.board);
         if (p.err) return send(p.err.code, { error: p.err.error, boards: p.err.boards });
         const b = p.board;
-        const need = [...new Set((parsed.ops || []).map(o => o && typeof o.op === 'string' && o.op.includes('.') ? o.op.split('.')[0] : 'base'))];
+        const nameOf = (o) => o && typeof o.op === 'string' && o.op.includes('.') ? o.op.split('.')[0] : 'base';
+        const need = [...new Set((parsed.ops || []).flatMap(o => o && o.op === 'group' && Array.isArray(o.ops) ? [nameOf(o)].concat(o.ops.map(nameOf)) : [nameOf(o)]))];
         const missing = need.filter(c => !b.caps.includes(c));
         if (missing.length) return send(422, { error: 'The plugin open on this board (' + (b.kind === 'point-pattern' ? 'AI Canvas' : 'AI Bridge') + ') cannot do "' + missing.join('", "') + '" operations. ' + (missing.includes('pp') ? (b.kind === 'point-pattern' ? 'AI Canvas is open, but this version cannot do vector operations yet.' : 'Ask the user to open AI Canvas in this board.') : 'Check the operation names in the instructions.'), board: publicBoard(b) });
         const id = ++seq;
@@ -280,6 +422,7 @@ async function serve(argv) {
             if (d.scope !== undefined) b.scope = d.scope ? { id: d.scope.id, name: d.scope.name } : null;
             try { b.ws.send(JSON.stringify({ type: 'verified', by: client, at: b.verifiedAt })); } catch (e) {}
           }
+          try { noteUsage(ops, size, result, client); } catch (e) {}
           send(200, { board: publicBoard(b), result });
         });
         b.ws.send(JSON.stringify({ type: 'cmd', id, ops: parsed.ops || [], client }));
@@ -314,6 +457,21 @@ async function serve(argv) {
       if (!me) return;
       if (m.type === 'identity') { me.name = String(m.name || me.name).slice(0, 200); me.page = String(m.page || me.page).slice(0, 200); me.scope = m.scope || null; me.canCreate = !!m.canCreate; me.owned = Array.isArray(m.owned) ? m.owned.slice(0, 20).map(x => String(x).slice(0, 80)) : []; return; }
       if (m.type === 'result' && pending.has(m.id)) { pending.get(m.id)(m.result); pending.delete(m.id); return; }
+      if (m.type === 'library-save') {
+        let reply; try { const name = library.checkName(m.name); reply = Object.assign({ type: 'library-saved', ok: true }, library.save(HOME, library.buildStamp(name, Array.isArray(m.parts) ? m.parts : [], m), { replace: !!m.replace })); } catch (e) { reply = { type: 'library-saved', ok: false, error: String((e && e.message) || e) }; }
+        try { ws.send(JSON.stringify(reply)); } catch (e) {} return;
+      }
+      if (m.type && String(m.type).startsWith('library-') && m.type !== 'library-save') {
+        const send = (o) => { try { ws.send(JSON.stringify(Object.assign({ type: m.type, rid: m.rid }, o))); } catch (e) {} };
+        try {
+          if (m.type === 'library-list') { const r = library.listPage(HOME, { folder: m.folder === undefined ? '*' : m.folder, kind: m.kind, query: m.q, offset: m.offset, limit: m.limit }); return send(Object.assign({ ok: true }, r)); }
+          if (m.type === 'library-delete') return send(Object.assign({ ok: true }, library.remove(HOME, m.name)));
+          if (m.type === 'library-rename') return send(Object.assign({ ok: true }, library.renameTo(HOME, m.name, m.to)));
+          if (m.type === 'library-move') return send(Object.assign({ ok: true }, library.moveTo(HOME, m.name, m.folder)));
+          if (m.type === 'library-expand') { const e = library.readEntry(HOME, library.checkName(m.name)); if (!e) throw new Error('no library entry named "' + m.name + '"'); return send({ ok: true, name: e.name, kind: e.kind, group: library.expand(HOME, Object.assign({ op: e.kind, name: e.name }, m.opts || {})) }); }
+        } catch (e) { return send({ ok: false, error: String((e && e.message) || e) }); }
+        return;
+      }
       if (m.type === 'set-autostart') { let on = false, err = null; try { on = autostartSet(!!m.on); } catch (e) { err = String(e.message || e); } ws.send(JSON.stringify({ type: 'autostart', on, error: err })); return; }
     });
     ws.on('close', () => { if (me && boards.get(me.id) === me) { boards.delete(me.id); out('board disconnected: ' + me.name); announcePeers(); } });
@@ -444,14 +602,14 @@ async function callBridge(ops, board) {
   return r;
 }
 const MCP_TOOLS = [
-  { name: 'bridge_instructions', description: 'Read this first. The rules and the full list of operations for drawing on the FigJam board through AI Bridge.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'bridge_instructions', description: 'Read this first. The rules and the operations for drawing on the FigJam board through AI Bridge. Without topic you get the short core; topic: an operation name (for example "sticky"), "tables", "vector", "advanced" or "all" gives the details.', inputSchema: { type: 'object', properties: { topic: { type: 'string' } } } },
   { name: 'bridge_status', description: 'Is AI Bridge running, and which FigJam boards are connected (with their board codes).', inputSchema: { type: 'object', properties: {} } },
   { name: 'bridge_verify', description: 'Do a real read of the board the user has open in FigJam. Reports the board name, page, board code and workspace section. Tell the user what it reports and wait for their yes before editing. If several boards are open, pass the board code the user names.', inputSchema: { type: 'object', properties: { board: { type: 'string', description: 'board code, only needed when several boards are connected' } } } },
   { name: 'bridge_send', description: 'Run drawing operations on the FigJam board, inside the workspace section the user chose. ops is a list such as [{"op":"table","rows":[["A","B"],["1","2"]]}]. Call bridge_instructions for every operation. An export operation returns the picture so you can look at the board.', inputSchema: { type: 'object', properties: { ops: { type: 'array', items: { type: 'object' } }, board: { type: 'string' } }, required: ['ops'] } }
 ];
 async function mcpCall(name, args) {
   args = args || {};
-  if (name === 'bridge_instructions') { let t; try { t = fs.readFileSync(path.join(HOME, 'instructions.md'), 'utf8'); } catch (e) { t = instructionsText(); } return { content: [{ type: 'text', text: t }] }; }
+  if (name === 'bridge_instructions') return { content: [{ type: 'text', text: instructionsFor(args && args.topic) }] };
   if (name === 'bridge_status') {
     const run = await ensureCompanion();
     if (!run) return { isError: true, content: [{ type: 'text', text: 'AI Bridge is not running and could not be started.' }] };
@@ -578,7 +736,7 @@ async function install() {
   }
   try { if (!WIN) fs.chmodSync(INSTALLED_EXE, 0o755); } catch (e) {}
   writeReg({ app: 'ai-bridge', version: VERSION, protocol: PROTOCOL, port: (prev && prev.port) || PORTS[0], token: (prev && prev.token) || crypto.randomBytes(24).toString('hex'), exe: INSTALLED_EXE, instructions: path.join(HOME, 'instructions.md'), installedAt: new Date().toISOString() });
-  fs.writeFileSync(path.join(HOME, 'instructions.md'), instructionsText());
+  fs.writeFileSync(path.join(HOME, 'instructions.md'), cliText());
   out('Wrote instructions for AI tools: ' + path.join(HOME, 'instructions.md'));
   if (WIN && !NO_SYSTEM) {
     try {
@@ -644,6 +802,7 @@ async function uninstall() {
     else if (cmd === 'restart') { const r = await monitor.restart(monCtx(), { everything: !!a.all }); out(JSON.stringify(r)); process.exit(r.ok ? 0 : 2); }
     else if (cmd === 'connect') await cmdConnect(a);
     else if (cmd === 'version') out(VERSION);
-    else { out('AI Bridge ' + VERSION + '\ncommands: status, boards, verify, send, autostart, connect, mcp, stop, restart, monitor, serve, install, uninstall'); }
+    else if (cmd === 'help') out(instructionsFor(a._[1]));
+    else { out('AI Bridge ' + VERSION + '\ncommands: status, boards, verify, send, help, autostart, connect, mcp, stop, restart, monitor, serve, install, uninstall'); }
   } catch (e) { out('error: ' + (e && e.message || e)); process.exit(1); }
 })();

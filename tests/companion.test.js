@@ -66,6 +66,9 @@ const step = (s) => console.log('  ok  ' + s);
   r = await sh(INST, ['verify']); assert(r.code === 0 && /VERIFIED/.test(r.out) && /Board name: Board One/.test(r.out) && r.out.includes('Board code: ' + p1.welcome.code) && /Workspace section: Board One workspace/.test(r.out), 'verify output: ' + r.out);
   await sleep(200); assert(p1.got.some(m => m.type === 'verified'), 'plugin is told the AI verified');
   step('AI verify: real read through the plugin; prints board name, code, workspace; plugin is notified');
+  const getU = () => new Promise(res => http.get({ host: '127.0.0.1', port, path: '/usage', headers: { authorization: 'Bearer ' + token } }, r => { let b = ''; r.on('data', c => b += c); r.on('end', () => res(JSON.parse(b))); }));
+  let u = await getU(); assert(u.calls >= 1 && u.tokensIn > 0 && u.tokensOut > 0 && u.top.some(x => x.op === 'identity') && u.recent.length >= 1 && !JSON.stringify(u).includes('Board One workspace')); step('traffic counter: a call through the bridge is counted (calls, estimated tokens, per operation) and no content is stored');
+  const rst = await post(port, '/usage-reset', '{}', { authorization: 'Bearer ' + token, 'content-type': 'application/json' }); u = await getU(); assert(rst.status === 200 && u.calls === 0 && u.top.length === 0); step('the counter can be reset');
 
   // --- board two connects: switching boards must not be silent
   const p2 = await fakePlugin(port, 'Board Two'); assert(p2.welcome.others === 1, 'second board told about the first');

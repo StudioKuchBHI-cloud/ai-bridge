@@ -61,7 +61,7 @@ let n = 0; const step = (s) => { n++; console.log('  ok  ' + s); };
   let m = await app.call('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test-desktop-app', version: '1' } });
   assert(m.result.serverInfo.name === 'ai-bridge' && m.result.capabilities.tools && /bridge_instructions/.test(m.result.instructions)); app.notify('notifications/initialized'); step('MCP: initialize answers with name, tools capability and first-step instructions');
   m = await app.call('tools/list'); assert(['bridge_instructions', 'bridge_status', 'bridge_verify', 'bridge_send'].every(t => m.result.tools.some(x => x.name === t)) && m.result.tools.every(t => t.inputSchema && t.description)); step('MCP: four tools with descriptions and input schemas');
-  m = await app.call('tools/call', { name: 'bridge_instructions', arguments: {} }); assert(/Operations/.test(m.result.content[0].text) && /desktop app/.test(m.result.content[0].text)); step('MCP: bridge_instructions returns the ops list');
+  m = await app.call('tools/call', { name: 'bridge_instructions', arguments: {} }); assert(/Operations/.test(m.result.content[0].text) && /Rules/.test(m.result.content[0].text) && m.result.content[0].text.length < 4200); step('MCP: bridge_instructions returns the ops list');
   m = await app.call('tools/call', { name: 'bridge_verify', arguments: {} }); assert(!m.result.isError && /VERIFIED/.test(m.result.content[0].text) && /Plugin: AI Canvas/.test(m.result.content[0].text)); step('MCP: bridge_verify does a real read and reports the board and plugin');
   m = await app.call('tools/call', { name: 'bridge_send', arguments: { ops: [{ op: 'export' }] } }); const img = m.result.content.find(c => c.type === 'image');
   assert(!m.result.isError && img && img.mimeType === 'image/png' && Buffer.from(img.data, 'base64').length === 4); step('MCP: bridge_send with export returns the picture itself to the app');
@@ -83,7 +83,7 @@ let n = 0; const step = (s) => { n++; console.log('  ok  ' + s); };
   const legacyExited = new Promise(res => legacy.on('exit', () => res(true)));
   r = await sh(EXE, []); assert(r.code === 0 && /AI Bridge is running/.test(r.out), 'upgrade over a legacy companion: ' + r.out);
   assert(await Promise.race([legacyExited, sleep(3000).then(() => false)]), 'the old companion was stopped'); assert(reg().token === old.token, 'token kept');
-  assert(/"version": "1.5.0"/.test((await sh(INST, ['status'])).out)); step('upgrade: an older companion (no instance id) is recognised by its registered port, stopped and replaced; token kept');
+  assert(/"version": "1.9.0"/.test((await sh(INST, ['status'])).out)); step('upgrade: an older companion (no instance id) is recognised by its registered port, stopped and replaced; token kept');
 
   // ----- connect helper (fake profile folder)
   r = await sh(INST, ['connect', 'status']); assert(/claude-desktop: not found/.test(r.out) && /codex: not found/.test(r.out)); step('connect status: apps that are not installed are reported as not found');
